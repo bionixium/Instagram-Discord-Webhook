@@ -1,10 +1,12 @@
 #!/usr/bin/python
 
 # DESCRIPTION:
-# Uses Apify's Instagram scraper (residential proxies, no account needed).
-# 1.) Calls Apify API to get the latest post from the target Instagram account.
-# 2.) If a new post is detected, sends it to Discord via webhook.
-# 3.) Saves state between GitHub Actions runs via state.txt.
+# Uses Apify's Instagram post scraper (residential proxies, no account needed).
+# 1.) Calls Apify to get the most recent posts of the target Instagram account
+#     (pinned posts skipped, only posts newer than the last one already seen).
+# 2.) Sends every new post to Discord, oldest first, so none are missed when
+#     several posts are published between two runs.
+# 3.) Saves state between GitHub Actions runs via state.txt (JSON).
 
 # REQUIREMENTS:
 # - Python v3.9+
@@ -17,53 +19,105 @@
 
 import os
 import json
+import time
 import requests
 
 STATE_FILE  = "state.txt"
-APIFY_TOKEN = os.environ["APIFY_TOKEN"]
-IG_TARGET   = os.environ["IG_TARGET"]
-WEBHOOK_URL = os.environ["WEBHOOK_URL"]
+APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "")
+IG_TARGET   = os.environ.get("IG_TARGET", "")
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "")
 
-ACTOR_ID = "apify~instagram-scraper"
+ACTOR_ID      = "apify~instagram-post-scraper"
+FETCH_LIMIT   = 5    # max posts fetched per run (= max posts sent per run)
+SEEN_ID_LIMIT = 50   # how many already-sent post IDs to remember
 
 
-def get_latest_post() -> dict:
-    """Run Apify Instagram scraper and return the latest post."""
+class ApifyError(Exception):
+    pass
+
+
+def fetch_recent_posts(newer_than: str | None) -> list[dict]:
+    """Run the Apify scraper and return recent non-pinned posts, newest first."""
     url = (
         f"https://api.apify.com/v2/acts/{ACTOR_ID}/run-sync-get-dataset-items"
-        f"?token={APIFY_TOKEN}&timeout=120&memory=256"
+        f"?token={APIFY_TOKEN}&timeout=120&memory=256&maxItems={FETCH_LIMIT}"
     )
     payload = {
-        "directUrls": [f"https://www.instagram.com/{IG_TARGET}/"],
-        "resultsType": "posts",
-        "resultsLimit": 1,
+        "username":        [IG_TARGET],
+        "resultsLimit":    FETCH_LIMIT,
+        "skipPinnedPosts": True,
     }
-    resp = requests.post(url, json=payload, timeout=120)
-    resp.raise_for_status()
+    if newer_than:
+        # Only posts published after the last one we already sent:
+        # most runs return nothing, so they cost almost nothing on Apify.
+        payload["onlyPostsNewerThan"] = newer_than
+
+    resp = requests.post(url, json=payload, timeout=150)
+    if not resp.ok:
+        hint = ""
+        if resp.status_code == 401:
+            hint = (" -> Token Apify refusé : génère un nouveau token sur "
+                    "console.apify.com (Settings > API & Integrations) et mets-le "
+                    "dans le secret GitHub APIFY_TOKEN.")
+        elif resp.status_code in (402, 403):
+            hint = " -> Crédits Apify épuisés ou acteur non autorisé : vérifie ton compte Apify."
+        raise ApifyError(f"Apify HTTP {resp.status_code}: {resp.text[:500]}{hint}")
 
     items = resp.json()
-    if not items:
-        raise ValueError("No posts returned by Apify.")
+    if isinstance(items, dict):  # Apify returns an object on actor errors
+        raise ApifyError(f"Unexpected Apify response: {json.dumps(items)[:500]}")
 
-    post = items[0]
-    return {
-        "id":        post.get("id") or post.get("shortCode"),
-        "post_url":  post.get("url") or f"https://www.instagram.com/p/{post.get('shortCode')}/",
-        "image_url": post.get("displayUrl"),
-        "caption":   (post.get("caption") or "")[:2000],
-    }
+    posts = []
+    for item in items:
+        if item.get("error") or item.get("isPinned"):
+            continue
+        post_id = item.get("id") or item.get("shortCode")
+        if not post_id:
+            continue
+        short = item.get("shortCode")
+        posts.append({
+            "id":        str(post_id),
+            "timestamp": item.get("timestamp") or "",
+            "post_url":  item.get("url") or f"https://www.instagram.com/p/{short}/",
+            "image_url": item.get("displayUrl"),
+            "caption":   (item.get("caption") or "")[:2000],
+        })
+
+    posts.sort(key=lambda p: p["timestamp"], reverse=True)
+    return posts
 
 
-def load_last_id() -> str | None:
-    if os.path.exists(STATE_FILE):
-        content = open(STATE_FILE).read().strip()
-        return content if content else None
-    return None
+def load_state() -> dict | None:
+    """Return {"last_timestamp": str|None, "seen_ids": [...]}, or None if no state."""
+    if not os.path.exists(STATE_FILE):
+        return None
+    content = open(STATE_FILE).read().strip()
+    if not content or content == "None":
+        return None
+    try:
+        state = json.loads(content)
+        if isinstance(state, dict):
+            state.setdefault("last_timestamp", None)
+            state.setdefault("seen_ids", [])
+            return state
+    except json.JSONDecodeError:
+        pass
+    # Legacy format: state.txt only contained the last post ID.
+    return {"last_timestamp": None, "seen_ids": [content]}
 
 
-def save_last_id(post_id: str) -> None:
+def save_state(state: dict) -> None:
+    state["seen_ids"] = state["seen_ids"][-SEEN_ID_LIMIT:]
     with open(STATE_FILE, "w") as f:
-        f.write(post_id)
+        json.dump(state, f, indent=2)
+        f.write("\n")
+
+
+def remember(state: dict, post: dict) -> None:
+    if post["id"] not in state["seen_ids"]:
+        state["seen_ids"].append(post["id"])
+    if post["timestamp"] and post["timestamp"] > (state["last_timestamp"] or ""):
+        state["last_timestamp"] = post["timestamp"]
 
 
 def send_to_discord(post: dict) -> None:
@@ -91,26 +145,44 @@ def send_to_discord(post: dict) -> None:
 
 def main():
     print(f"Checking @{IG_TARGET} via Apify …")
+    state = load_state()
 
-    post    = get_latest_post()
-    post_id = str(post["id"])
-    print(f"Latest post ID: {post_id}")
+    posts = fetch_recent_posts(state["last_timestamp"] if state else None)
+    print(f"Apify returned {len(posts)} post(s): {[p['id'] for p in posts]}")
 
-    if not post_id or post_id == "None":
-        print("Apify returned no valid post ID — skipping to avoid false notification.")
+    if state is None:
+        state = {"last_timestamp": None, "seen_ids": []}
+        for post in reversed(posts):
+            remember(state, post)
+        save_state(state)
+        print("First run — state recorded, nothing sent to Discord.")
         return
 
-    last_id = load_last_id()
+    # Newest first: stop at the first post we already know (older ones were
+    # already handled), and drop anything not newer than the last sent post.
+    new_posts = []
+    for post in posts:
+        if post["id"] in state["seen_ids"]:
+            break
+        if state["last_timestamp"] and post["timestamp"] and post["timestamp"] <= state["last_timestamp"]:
+            continue
+        new_posts.append(post)
 
-    if last_id is None:
-        save_last_id(post_id)
-        print("First run — state recorded, nothing sent to Discord.")
-    elif post_id != last_id:
-        print("New post detected!")
-        send_to_discord(post)
-        save_last_id(post_id)
-    else:
+    if not new_posts:
+        # Still record the timestamp of a known post (legacy state migration).
+        for post in posts:
+            if post["id"] in state["seen_ids"]:
+                remember(state, post)
+        save_state(state)
         print("No new post.")
+        return
+
+    print(f"{len(new_posts)} new post(s) detected!")
+    for post in reversed(new_posts):          # oldest first
+        send_to_discord(post)
+        remember(state, post)
+        save_state(state)                     # saved after each send: no duplicates on crash
+        time.sleep(1)                         # stay under Discord webhook rate limits
 
 
 if __name__ == "__main__":
@@ -120,4 +192,8 @@ if __name__ == "__main__":
         print(f"Missing environment variables: {', '.join(missing)}")
         raise SystemExit(1)
 
-    main()
+    try:
+        main()
+    except ApifyError as e:
+        print(f"ERROR: {e}")
+        raise SystemExit(1)

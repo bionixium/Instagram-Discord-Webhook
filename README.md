@@ -143,8 +143,8 @@ C'est normal — au premier lancement rien n'est envoyé sur Discord. À partir 
 | Erreur | Solution |
 |---|---|
 | `Missing environment variables` | Un secret GitHub est manquant ou mal orthographié |
-| `Apify error 401` | Token Apify invalide ou expiré |
-| `No posts returned` | Le compte Instagram est privé ou n'existe pas |
+| `Apify HTTP 401` | Token Apify invalide ou expiré → génère-en un nouveau et mets à jour le secret `APIFY_TOKEN` |
+| `Apify HTTP 402` / `403` | Crédits Apify épuisés pour le mois |
 | `Discord webhook error 404` | L'URL du webhook Discord est invalide |
 
 ---
@@ -168,7 +168,7 @@ L'intervalle se configure dans cron-job.org (pas dans le code).
 ```
 ├── instagram-discord.py        # Script principal
 ├── requirements.txt            # Dépendances Python
-├── state.txt                   # ID du dernier post vu (créé automatiquement)
+├── state.txt                   # Derniers posts envoyés, en JSON (créé automatiquement)
 └── .github/
     └── workflows/
         └── monitor.yml         # Configuration GitHub Actions
